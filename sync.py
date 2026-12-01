@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -45,12 +46,11 @@ KYIV = timezone(timedelta(hours=2))
 
 # ---------- download & parse ----------
 
-def download(folder):
+def download_feeds(folder):
     token = os.environ.get("PLANETA_FEED_TOKEN")
     if not token:
         sys.exit("PLANETA_FEED_TOKEN is not set")
     folder.mkdir(parents=True, exist_ok=True)
-    paths = []
     for name in FEEDS:
         path = folder / f"{name}.xml"
         url = URL + urlencode({"file": path.name, "token": token})
@@ -60,14 +60,16 @@ def download(folder):
                 with urlopen(req, timeout=300) as r, open(path, "wb") as f:
                     while chunk := r.read(1 << 20):
                         f.write(chunk)
+                parsed = parse_feed(path)
                 break
-            except OSError as e:
+            except (OSError, IncompleteRead, ET.ParseError) as error:
+                reason = error.__class__.__name__
                 if attempt == 2:
-                    sys.exit(f"Download failed: {name}: {e.__class__.__name__}")
+                    sys.exit(f"Download or XML parsing failed: {name}: {reason}")
+                print(f"Retrying {name} after {reason} (attempt {attempt + 1}/3)", flush=True)
                 time.sleep(30)
         print(f"downloaded {name}: {path.stat().st_size} bytes")
-        paths.append(path)
-    return paths
+        yield name, parsed
 
 
 def text(el, tag):
@@ -308,25 +310,28 @@ def main():
     ap.add_argument("--sale", type=Path, help="sale.json from tools/parse_sale.py")
     a = ap.parse_args()
 
-    paths = [a.feeds / f"{n}.xml" for n in FEEDS] if a.feeds else download(ROOT / ".feeds")
+    feeds = (
+        ((name, parse_feed(a.feeds / f"{name}.xml")) for name in FEEDS)
+        if a.feeds
+        else download_feeds(ROOT / ".feeds")
+    )
     try:  # previous report.json (the workflow fetches it from the live site)
         prev = json.loads(a.state.read_text(encoding="utf-8")) if a.state.exists() else {}
     except ValueError:
         prev = {}
     cats, merged, feed_info, conflicts = {}, {}, {}, 0
-    for path in paths:
-        date, c, offers = parse_feed(path)
-        before = prev.get("feeds", {}).get(path.stem, {}).get("offers")
+    for name, (date, c, offers) in feeds:
+        before = prev.get("feeds", {}).get(name, {}).get("offers")
         if before and len(offers) < before * (1 - MAX_DROP):
-            sys.exit(f"{path.stem}: {len(offers)} offers vs {before} last run, aborting")
-        feed_info[path.stem] = {"date": date, "offers": len(offers)}
+            sys.exit(f"{name}: {len(offers)} offers vs {before} last run, aborting")
+        feed_info[name] = {"date": date, "offers": len(offers)}
         cats.update(c)
         for o in offers:
             if o["sku"] in merged:
                 conflicts += 1
                 continue
             merged[o["sku"]] = o
-        print(f"{path.stem}: {len(offers)} offers, feed date {date}")
+        print(f"{name}: {len(offers)} offers, feed date {date}")
 
     with open(ROOT / "config" / "store.csv", encoding="utf-8") as f:
         store_rows = list(csv.DictReader(f))
