@@ -1,12 +1,10 @@
-"""Nightly Planeta -> PriceCreator (store 47931 «Червоний жук») feed builder.
+"""Planeta -> PriceCreator (store 47931 «Червоний жук») feed builder.
 
 1. Downloads the 7 Planeta feeds (token from env PLANETA_FEED_TOKEN).
 2. Validates them; any failure aborts the run, so yesterday's published feed stays.
 3. Merges them into one set of offers keyed by Planeta vendorCode.
-4. Items already in the store (config/store.csv, matched by article == vendorCode)
-   go to site/stock.xml with the store OFFERID, recalculated price and stock.
-5. Items not in the store go to site/new.xml (split into new-N.xml if large)
-   with a stable Latin offer id and article JUK-<vendorCode>.
+4. Keeps existing OFFERIDs and uses stable IDs for new offers in site/feed.xml.
+5. Intraday builds are restricted to inventory by refresh_stock.py before publication.
 
 Price = (wholesale x k + 30 + Smart) / (0.75 - commission), rounded up,
 never below the current store price (see pricing.py).
@@ -83,6 +81,16 @@ def parse_param(p):
     return name, (p.get("name") or "").strip(), ua or ru, ru or ua
 
 
+def supplier_stock(el):
+    available = el.get("available")
+    qty = text(el, "quantity_in_stock")
+    if available == "false":
+        return 0
+    if available != "true" or not qty or not qty.isascii() or not qty.isdigit() or int(qty) > 100000:
+        raise ValueError("Missing or invalid availability/quantity in supplier feed")
+    return int(qty)
+
+
 def parse_feed(path):
     root_date, cats, offers = None, {}, []
     for ev, el in ET.iterparse(path, events=("start", "end")):
@@ -104,7 +112,7 @@ def parse_feed(path):
             offers.append({
                 "sku": text(el, "vendorCode") or el.get("id", ""),
                 "available": el.get("available") == "true",
-                "qty": int(text(el, "quantity_in_stock") or 0),
+                "qty": supplier_stock(el),
                 "cost": D(costs[0]) if len(costs) == 1 else None,
                 "retail": D(text(el, "price") or 0),
                 "category": text(el, "categoryId"),
