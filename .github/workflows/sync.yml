@@ -29,7 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      STOCK_ONLY: ${{ github.event.schedule == '17 7,12,16 * * *' || inputs.stock_only == true }}
+      STOCK_ONLY: ${{ inputs.stock_only == true }}
+      NIGHTLY: ${{ github.event.schedule == '0 1 * * *' }}
     outputs:
       has_new: ${{ steps.newcheck.outputs.has_new }}
       publish: ${{ steps.ready.outputs.publish }}
@@ -46,22 +47,29 @@ jobs:
           curl --retry 2 -fsS "$base/new_ids.txt" -o prev_new_ids.txt
           curl --retry 2 -fsS "$base/sale.json" -o prev_sale.json
           python -c 'import json; r=json.load(open("state.json")); assert len(r["feeds"]) == 7 and r["new_items"] + r["store_matched"] >= 32000'
-          if [ "$STOCK_ONLY" = true ]; then
-            curl --retry 2 -fsS "$base/feed.xml" -o before.xml
-            cp prev_sale.json sale.json
-          fi
-      - name: Planeta sale page (falls back to the previous list if the site fails)
+          curl --retry 2 -fsS "$base/feed.xml" -o before.xml
+      - name: Planeta sale page (stock only if the sale list is incomplete)
         if: env.STOCK_ONLY != 'true'
-        run: python tools/parse_sale.py sale.json || { echo "::warning::sale page not parsed, using previous list"; if [ -f prev_sale.json ]; then cp prev_sale.json sale.json; fi; }
+        run: |
+          if ! python tools/parse_sale.py sale.json; then
+            echo "::warning::Incomplete Planeta sale data. Only updating stock."
+            echo "STOCK_ONLY=true" >> "$GITHUB_ENV"
+          fi
       - name: Build feeds
         env:
           PLANETA_FEED_TOKEN: ${{ secrets.PLANETA_FEED_TOKEN || secrets.LANETA_FEED_TOKEN }}
         run: |
+          if [ "$STOCK_ONLY" = true ]; then cp prev_sale.json sale.json; fi
+          test -s sale.json
           python sync.py --state state.json --site site --sale sale.json
-          if [ "$STOCK_ONLY" = true ]; then python refresh_stock.py; fi
-          if [ -f sale.json ]; then cp sale.json site/sale.json; fi
+          if [ "$STOCK_ONLY" = true ]; then
+            python refresh_stock.py
+          elif [ "$NIGHTLY" != true ]; then
+            python refresh_stock.py --prices
+          fi
+          cp sale.json site/sale.json
       - name: New products since the previous run?
-        if: env.STOCK_ONLY != 'true'
+        if: env.NIGHTLY == 'true' && env.STOCK_ONLY != 'true'
         id: newcheck
         run: python tools/check_new.py prev_new_ids.txt site/new_ids.txt
       - name: Test mode (small feed.xml)
@@ -83,7 +91,7 @@ jobs:
         if: github.ref == 'refs/heads/main' && !inputs.test_ids
         run: |
           if [ ! -f unchanged.flag ]; then
-            python -c 'from refresh_stock import *; read_feed(Path("site/feed.xml"),json.loads(Path("site/report.json").read_text()),32000)'
+            python -c 'from refresh_stock import *; read_feed(Path("site/feed.xml"),json.loads(Path("site/report.json").read_text()),32000,{})'
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/configure-pages@v5

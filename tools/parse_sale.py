@@ -5,7 +5,7 @@
 Writes one record per product card:
     {"url", "title", "origin": old price, "sale": sale price,
      "codes": model codes from the card (variant numbers), "prices": variant sale prices}
-sync.py matches cards to feed offers by model code and uses the sale price as cost.
+sync.py matches the model and original retail price and applies the discount to wholesale.
 """
 import html
 import json
@@ -23,6 +23,8 @@ OLD = re.compile(r'product-price__old-value"[^>]*>([^<]*)<')
 MAIN = re.compile(r'product-price__main-value"[^>]*>([^<]*)<(?:/span><span class="product-price__main-coins"[^>]*>([^<]*)<)?')
 NUMBER = re.compile(r'data-product-variant--number="([^"]*)"')
 VPRICE = re.compile(r'data-product-variant--price="([^"]*)"')
+VARIANT = re.compile(r'<(?:option|input)\b[^>]*data-product-variant--id="[^"]+"[^>]*>', re.S)
+FIELDS = re.compile(r'data-product-variant--([\w-]+)="([^"]*)"')
 
 
 def fetch(offset, cache):
@@ -65,32 +67,61 @@ def parse(text):
             continue
         title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", t.group(2)))).strip()
         codes = sorted({html.unescape(c).strip() for c in NUMBER.findall(chunk) if c.strip()})
-        prices = sorted({p for p in (num(x) for x in VPRICE.findall(chunk)) if p})
+        # The displayed card price must be common to every listed size / colour.
+        # Planeta stores the cents separately, including on half-hryvnia offers.
+        variants = [dict(FIELDS.findall(tag)) for tag in VARIANT.findall(chunk)]
+        if len(variants) != len(VPRICE.findall(chunk)):
+            raise ValueError("Unrecognised sale variant format")
+        # Colour radio buttons expose only the integer part of each price.
+        if variants and all("coins" not in v and "origin-val" not in v for v in variants):
+            if any(num(v["price"]) != int(sale) for v in variants):
+                continue
+            variants = []
+        prices = sorted({num(v["price"], v.get("coins")) for v in variants})
+        origins = {num(v.get("origin-val"), v.get("origin-coins")) for v in variants}
+        if variants and (prices != [sale] or origins != {origin}):
+            continue
         cards.append({"url": t.group(1), "title": title, "origin": origin, "sale": sale,
                       "codes": codes, "prices": prices})
     return cards
 
 
+def collect(get, previous_count=0):
+    first = get(0)
+    offsets = [int(x) for x in re.findall(r"rasprodazha\?per_page=(\d+)", first)]
+    last = max(offsets) if offsets else 0
+    if last % STEP or last > 1000 * STEP:
+        raise ValueError("Invalid sale pagination")
+    seen = {}
+    for offset in range(0, last + STEP, STEP):
+        page = get(offset) if offset else first
+        total = len(CARD_SPLIT.findall(page))
+        batch = parse(page)
+        if not total or (offset < last and total != STEP) or len(batch) < 0.8 * total:
+            raise ValueError(f"Incomplete sale page at offset {offset}")
+        before = len(seen)
+        for card in batch:
+            if seen.setdefault(card["url"], card) != card:
+                raise ValueError("Conflicting sale prices on different pages")
+        if len(seen) == before:
+            raise ValueError("Repeated sale page")
+    if len(seen) < max(1, previous_count * .8):
+        raise ValueError("Unconfirmed drop in sale coverage")
+    return list(seen.values()), last // STEP + 1
+
+
 def main(dest, cache=None):
     if cache:
         Path(cache).mkdir(parents=True, exist_ok=True)
-    first = fetch(0, cache)
-    offsets = [int(x) for x in re.findall(r"rasprodazha\?per_page=(\d+)", first)]
-    last = max(offsets) if offsets else 0
-    cards = parse(first)
-    for offset in range(STEP, last + STEP, STEP):
-        cards += parse(fetch(offset, cache))
-        if not cache:
+    def get(offset):
+        if offset and not cache:
             time.sleep(1)
-    seen, unique = set(), []
-    for c in cards:
-        if c["url"] not in seen:
-            seen.add(c["url"])
-            unique.append(c)
-    if not unique:
-        sys.exit("sale page parsed to zero cards; layout changed?")
+        return fetch(offset, cache)
+    previous = Path("prev_sale.json")
+    count = len(json.loads(previous.read_text(encoding="utf-8"))) if previous.exists() else 0
+    unique, pages = collect(get, count)
     Path(dest).write_text(json.dumps(unique, ensure_ascii=False), encoding="utf-8")
-    print(f"pages: {last // STEP + 1}, sale cards: {len(unique)}")
+    print(f"pages: {pages}, sale cards: {len(unique)}")
 
 
 if __name__ == "__main__":

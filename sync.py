@@ -4,7 +4,7 @@
 2. Validates them; any failure aborts the run, so yesterday's published feed stays.
 3. Merges them into one set of offers keyed by Planeta vendorCode.
 4. Keeps existing OFFERIDs and uses stable IDs for new offers in site/feed.xml.
-5. Intraday builds are restricted to inventory by refresh_stock.py before publication.
+5. Intraday builds update only prices and stock of known offers before publication.
 
 Price = (wholesale x k + 30 + Smart) / (0.75 - commission), rounded up,
 never below the current store price (see pricing.py).
@@ -279,13 +279,18 @@ def sale_costs(merged, cards):
         model = sku.split("_", 1)[0].upper()
         if len(model) >= 3:
             by_model[model].append(sku)
-    costs, stats = {}, Counter()
+    costs, stats, conflicts = {}, Counter(), set()
     for card in cards:
         origin, sale = D(str(card["origin"])), D(str(card["sale"]))
+        if not 0 < sale < origin:
+            raise ValueError("Invalid promotion")
         models = {c.upper() for c in card.get("codes", []) if c.upper() in by_model}
-        if not models:
+        if not card.get("codes"):
             tokens = {t.upper() for t in CODE_TOKEN.findall(card.get("title", ""))}
             models = {t for t in tokens if t in by_model and any(ch.isdigit() for ch in t)}
+        if len(models) > 1 or len(set(card.get("codes", []))) > 1:
+            stats["sale card: ambiguous model"] += 1
+            continue
         if not models:
             stats["sale card: no matching model in feed"] += 1
             continue
@@ -294,9 +299,14 @@ def sale_costs(merged, cards):
             for sku in by_model[model]:
                 retail, wholesale = merged[sku]["retail"], merged[sku]["cost"]
                 if wholesale and retail > 0 and abs(retail - origin) <= 1:
-                    costs[sku] = (wholesale * sale / origin).quantize(D("0.01"))
+                    value = (wholesale * sale / origin).quantize(D("0.01"))
+                    if costs.setdefault(sku, value) != value:
+                        conflicts.add(sku)
                     hits += 1
         stats["sale card: matched" if hits else "sale card: old price differs from feed"] += 1
+    for sku in conflicts:
+        del costs[sku]
+    stats["sale offers with conflicting discounts"] = len(conflicts)
     stats["sale offers"] = len(costs)
     return costs, stats
 
@@ -353,7 +363,7 @@ def main():
     comm = Commission(load_tariffs(ROOT / "config" / "tariff.xlsx"), {r["offer_id"]: r for r in store_rows})
 
     stats, sources = Counter(), Counter()
-    # Items on Planeta's sale page: cost = sale price, price by the formula
+    # Items on Planeta's sale page: cost = wholesale x retail sale ratio, price by the formula
     # without the "never below the current price" floor, old price = our current one.
     sale = {}
     if a.sale and a.sale.exists():
@@ -412,8 +422,11 @@ def main():
         sched, src = comm.for_new(o)
         sources["new:" + src] += 1
         price = selling_price(sale.get(o["sku"], o["cost"]), 0, sched)
-        stats["sale: new item at sale cost"] += o["sku"] in sale
-        new_xml.append((o["category"], offer_xml(oid, o, price, "JUK-" + o["sku"])))
+        regular = None
+        if o["sku"] in sale:
+            regular = selling_price(o["cost"], 0, sched)
+            stats["sale: new item at sale cost"] += price < regular
+        new_xml.append((o["category"], offer_xml(oid, o, price, "JUK-" + o["sku"], price_old=regular)))
         new_ids.append(oid)
 
     a.site.mkdir(parents=True, exist_ok=True)

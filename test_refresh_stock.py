@@ -76,3 +76,28 @@ class StockTests(unittest.TestCase):
     def test_no_stock_change_skips_publish(self):
         (self.site / "report.json").write_text(json.dumps(self.next))
         self.assertFalse(update(self.site, self.old, self.report, self.ids, minimum=17))
+
+    def test_promo_start_end_and_preserve_other_fields(self):
+        data = self.old.read_bytes().replace(b'09:00', b'12:00')
+        promo = b'<price>320</price><price_old>500</price_old>'
+        full = b'<price>500</price>'
+        for start, end in [(full, promo), (promo, full)]:
+            with self.subTest(start=start):
+                self.old.write_bytes(self.build("09", 500).replace(full, start, 1))
+                self.candidate.write_bytes(data.replace(full, end, 1).replace(b'old & new', b'changed'))
+                (self.site / "report.json").write_text(json.dumps(self.next))
+                self.assertTrue(update(self.site, self.old, self.report, self.ids, 17, with_prices=True))
+                self.assertEqual(self.candidate.read_bytes(), data.replace(full, end, 1))
+
+    def test_invalid_prices_block_update(self):
+        for value in (b'0', b'NaN', b'-3', b'300</price><price>40', b'90</price><price_old>80</price_old><price>90'):
+            data = self.build("12", 500).replace(b'>500</price>', b'>' + value + b'</price>', 1)
+            self.candidate.write_bytes(data)
+            (self.site / "report.json").write_text(json.dumps(self.next))
+            with self.assertRaises(ValueError):
+                update(self.site, self.old, self.report, self.ids, 17, with_prices=True)
+
+    def test_mass_repricing_block(self):
+        (self.site / "report.json").write_text(json.dumps(self.next))
+        with self.assertRaisesRegex(ValueError, "retail price changes"):
+            update(self.site, self.old, self.report, self.ids, 17, with_prices=True)
