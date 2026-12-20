@@ -318,6 +318,28 @@ def new_offer_id(sku):
     return "JUK" + hashlib.sha1(sku.encode("utf-8")).hexdigest()[:10].upper()
 
 
+# Already exists in PriceCreator 47931. A missing source row is otherwise ignored.
+ABSENT_SKU = "IG-9905"
+
+
+def missing_clock(merged, store, used_ids):
+    """Zero only the approved card while its exact supplier SKU is missing."""
+    sku = ABSENT_SKU
+    if sku in merged:
+        return None
+    card = store.get(sku, {})
+    if card.get("offer_id") != sku or card.get("article") != sku or sku in used_ids:
+        raise ValueError("Unexpected clock identity")
+    price, reference = D(card["price"]), D(card["price_old"])
+    if (price, reference) != (D(1569), D("2510.4")):
+        raise ValueError("Review changed clock prices before a stock-only override")
+    o = dict(category="10662", available=False, qty=0, brand="Zelart", params=[],
+             name_ru="Шахматные часы Zelart IG-9905 черный",
+             name_ua="Шахові годинники Zelart IG-9905 чорний",
+             pictures=["https://content2.rozetka.com.ua/goods/images/original/294635162.jpg"])
+    return o["category"], offer_xml(sku, o, price, sku, full=False, price_old=reference)
+
+
 # ---------- main ----------
 
 def main():
@@ -411,6 +433,12 @@ def main():
         else:
             new_candidates.append(o)
     comm.learn_planeta(matched)
+    hold = missing_clock(merged, store, used_ids)
+    if hold:
+        if hold[0] not in cats:
+            raise ValueError("Missing supplier chess category")
+        stock_xml.append(hold)
+        stats["existing cards zeroed while absent"] += 1
 
     new_xml, new_ids = [], []
     for o in new_candidates:
@@ -442,11 +470,11 @@ def main():
     if size > MAX_FEED_BYTES:
         sys.exit(f"feed.xml is {size / 2**20:.0f} MB, over the {MAX_FEED_BYTES / 2**20:.0f} MB limit")
     new_files = []
-    missing = len(store_rows) - len(matched)
+    missing = len(store_rows) - len(stock_xml)
     report = {
         "generated": now.isoformat(timespec="minutes"),
         "feeds": feed_info, "supplier_offers": len(merged), "duplicates_across_feeds": conflicts,
-        "store_items": len(store_rows), "store_matched": len(matched), "store_not_in_feeds": missing,
+        "store_items": len(store_rows), "store_matched": len(stock_xml), "store_not_in_feeds": missing,
         "new_items": len(new_xml), "feed_mb": round(size / 2**20, 1), "files": ["feed.xml", *new_files],
         "stats": dict(stats), "commission_source": dict(sources),
     }

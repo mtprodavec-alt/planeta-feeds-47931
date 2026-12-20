@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 import xml.etree.ElementTree as ET
-from sync import FEEDS, supplier_stock
+from sync import FEEDS, supplier_stock, ABSENT_SKU, missing_clock
 from refresh_stock import update, read_feed
 
 
@@ -101,3 +101,24 @@ class StockTests(unittest.TestCase):
         (self.site / "report.json").write_text(json.dumps(self.next))
         with self.assertRaisesRegex(ValueError, "retail price changes"):
             update(self.site, self.old, self.report, self.ids, 17, with_prices=True)
+
+    def test_clock_zero_and_return(self):
+        sku = ABSENT_SKU
+        card = {sku: dict(article=sku, offer_id=sku, price="1569", price_old="2510.4")}
+        self.assertIsNone(missing_clock({sku: {}}, card, set()))
+        with self.assertRaises(ValueError):
+            missing_clock({}, card, {sku})
+        xml = missing_clock({}, card, set())[1].encode()
+        self.old.write_bytes(self.old.read_bytes().replace(
+            b"<offers>", b'<categories><category id="10662">chess</category></categories><offers>'))
+        self.candidate.write_bytes(self.candidate.read_bytes().replace(b"</offers>", xml+b"</offers>"))
+        self.next["store_matched"] += 1
+        data = self.run_refresh()
+        self.assertEqual(data[sku], (sku, 0))
+        self.assertEqual(self.candidate.read_bytes(), self.old.read_bytes().replace(
+            b"09:00", b"12:00").replace(b"</offers>", xml+b"</offers>"))
+        self.old.write_bytes(self.candidate.read_bytes().replace(b"12:00",b"09:00"))
+        self.report["store_matched"] += 1
+        self.candidate.write_bytes(self.candidate.read_bytes().replace(
+            b'available="false"', b'available="true"').replace(b">0</stock_quantity>", b">2</stock_quantity>"))
+        self.assertEqual(self.run_refresh()[sku], (sku, 2))
