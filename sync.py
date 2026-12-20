@@ -279,6 +279,9 @@ def sale_costs(merged, cards):
         model = sku.split("_", 1)[0].upper()
         if len(model) >= 3:
             by_model[model].append(sku)
+        # An underscore can also denote a decimal, e.g. a 1.5 litre bottle.
+        if "_" in sku:
+            by_model[sku.upper()].append(sku)
     costs, stats, conflicts = {}, Counter(), set()
     for card in cards:
         origin, sale = D(str(card["origin"])), D(str(card["sale"]))

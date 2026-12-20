@@ -49,3 +49,8 @@ class SaleTests(unittest.TestCase):
         self.assertEqual(selling_price(630, 0, schedule), 1416)
         self.assertEqual(selling_price(630, 1500, schedule), 1500)
         self.assertEqual(selling_price(315, 0, schedule), 758)
+
+    def test_decimal_in_model_does_not_discount_other_size(self):
+        feed = {sku: {"retail": D(85), "cost": D(60)} for sku in ("TY-9194-2", "TY-9194-2_5")}
+        item = dict(parse(card())[0], codes=["TY-9194-2_5"])
+        self.assertEqual(sale_costs(feed, [item])[0], {"TY-9194-2_5": D(30)})
