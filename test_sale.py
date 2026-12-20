@@ -1,8 +1,10 @@
 import unittest
+import tempfile
+from pathlib import Path
 from decimal import Decimal as D
 
 from pricing import selling_price
-from sync import sale_costs
+from sync import sale_costs, price_history
 from tools.parse_sale import collect, parse, STEP
 
 
@@ -15,6 +17,19 @@ def card(url="one", buttons=(42,)):
 
 
 class SaleTests(unittest.TestCase):
+    def test_old_price_requires_previous_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "before.xml"
+            self.assertFalse(price_history(path))
+            doc = ('<yml_catalog date="2026-12-20 21:46"><shop><name>Червоний жук</name>'
+                   '<offers><offer id="JUK943EA8AFCA"><article>JUK-ZB-5784_M</article>'
+                   '<price>1112</price><price_old>2122</price_old></offer></offers></shop></yml_catalog>')
+            path.write_text(doc, encoding="utf-8")
+            k = ("JUK943EA8AFCA", "JUK-ZB-5784_M")
+            self.assertEqual(price_history(path)[k], {1112})
+            path.write_text(doc.replace("21:46", "23:00"), encoding="utf-8")
+            self.assertEqual(price_history(path)[k], {1112, 2122})
+
     def test_validate_variants_and_cents(self):
         self.assertEqual(parse(card(buttons=(42, 42)))[0]["sale"], 42.5)
         self.assertEqual(parse(card(buttons=(42, 85))), [])

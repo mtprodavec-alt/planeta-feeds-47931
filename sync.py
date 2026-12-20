@@ -322,6 +322,32 @@ def new_offer_id(sku):
 ABSENT_SKU = "IG-9905"
 
 
+def price_history(path):
+    """Price evidence for JUK offers not yet present in the original store export."""
+    if not path.exists():
+        return {}
+    # These offers were already discounted in the 47931 export. Discard their
+    # first calculated reference until a prior regular selling price is seen.
+    no_reference = {"JUKD4D8F4E5A3", "JUKAD0EB4E0D2", "JUK3A5560EDBE", "JUK943EA8AFCA"}
+    evidence = {}
+    first_reference = False
+    for event, el in ET.iterparse(path, events=("start", "end")):
+        if event == "start" and el.tag == "yml_catalog":
+            first_reference = el.get("date") in ("2026-12-20 21:29", "2026-12-20 21:46")
+        elif event == "end" and el.tag == "offer":
+            oid = el.get("id", "")
+            if oid.startswith("JUK"):
+                key = (oid, text(el, "article"))
+                values = {D(text(el, "price"))}
+                if text(el, "price_old") and not (first_reference and oid in no_reference):
+                    values.add(D(text(el, "price_old")))
+                evidence[key] = values
+            el.clear()
+    if el.findtext("shop/name") != "Червоний жук":
+        raise ValueError("Wrong reference store")
+    return evidence
+
+
 def missing_clock(merged, store, used_ids):
     """Zero only the approved card while its exact supplier SKU is missing."""
     sku = ABSENT_SKU
@@ -349,6 +375,7 @@ def main():
     ap.add_argument("--state", type=Path, default=ROOT / "state.json",
                     help="previous run counts, used for the shrink check")
     ap.add_argument("--sale", type=Path, help="sale.json from tools/parse_sale.py")
+    ap.add_argument("--previous", type=Path, default=ROOT / "before.xml")
     a = ap.parse_args()
 
     paths = [a.feeds / f"{n}.xml" for n in FEEDS] if a.feeds else download(ROOT / ".feeds")
@@ -440,6 +467,7 @@ def main():
         stock_xml.append(hold)
         stats["existing cards zeroed while absent"] += 1
 
+    history = price_history(a.previous)
     new_xml, new_ids = [], []
     for o in new_candidates:
         if not o["pictures"]:
@@ -457,6 +485,9 @@ def main():
         if o["sku"] in sale:
             regular = selling_price(o["cost"], 0, sched)
             stats["sale: new item at sale cost"] += price < regular
+            if regular not in history.get((oid, "JUK-" + o["sku"]), ()):
+                regular = None
+                stats["sale: no verified reference"] += 1
         new_xml.append((o["category"], offer_xml(oid, o, price, "JUK-" + o["sku"], price_old=regular)))
         new_ids.append(oid)
 
