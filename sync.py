@@ -491,6 +491,8 @@ def main():
         new_xml.append((o["category"], offer_xml(oid, o, price, "JUK-" + o["sku"], price_old=regular)))
         new_ids.append(oid)
 
+    from continuity import restore
+    continuity = restore(a.previous, prev, feed_info, merged, store_rows, stock_xml, new_xml, new_ids)
     a.site.mkdir(parents=True, exist_ok=True)
     now = datetime.now(KYIV)
     # One feed for both jobs: PriceCreator auto-update refreshes price/stock of
@@ -507,7 +509,7 @@ def main():
         "feeds": feed_info, "supplier_offers": len(merged), "duplicates_across_feeds": conflicts,
         "store_items": len(store_rows), "store_matched": len(stock_xml), "store_not_in_feeds": missing,
         "new_items": len(new_xml), "feed_mb": round(size / 2**20, 1), "files": ["feed.xml", *new_files],
-        "stats": dict(stats), "commission_source": dict(sources),
+        "stats": dict(stats), "commission_source": dict(sources), "continuity": continuity,
     }
     (a.site / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     # Offer ids that are not in the store snapshot; the workflow compares this list

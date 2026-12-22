@@ -58,8 +58,7 @@ def update(site, before, previous, new_ids, minimum=32000, with_prices=False):
     require(len(keep) >= max(minimum, 0.90 * len(old)), "Unexpected loss of offer IDs")
     changes = sum(v != old[k] for k, v in keep.items())
     require(changes <= len(old) * .10, "Unexpected number of stock changes")
-    # Only this pre-existing PriceCreator offer may be restored to the XML
-    # between nightly runs. Never include unrelated new supplier products.
+    # Also keep the earlier, separately authorized clock exception.
     clock = b""
     if ABSENT_SKU not in old and fresh.get(ABSENT_SKU) == (ABSENT_SKU, 0):
         require(not any(a == ABSENT_SKU for a, _ in old.values()), "Duplicate clock article")
@@ -69,12 +68,26 @@ def update(site, before, previous, new_ids, minimum=32000, with_prices=False):
             lines = [line for line in candidate if line.startswith(b'<offer id="IG-9905" available="false">')]
         require(len(lines) == 1 and lines[0].endswith(b"</offer>\n"), "Missing clock block")
         clock = lines[0]
+    # A backfill is allowed only for an exact seller record in the verified prior catalog.
+    # Regular day runs still cannot add a new supplier offer. Keep existing retail prices.
+    restored = {}
+    if report.get("continuity"):
+        from continuity import compact, seed
+        history = seed()
+        articles = {a for a, _ in old.values()}
+        for oid in sorted((fresh.keys() - old.keys()) & history.keys()):
+            info = history[oid]
+            article, qty = fresh[oid]
+            require(info["article"] == article and article not in articles, "Unconfirmed returning article")
+            cat, xml = compact(info, qty)
+            restored[oid] = (cat, xml.encode(), (info["price"], info["old"] or None))
+        require(len(restored) + changes <= .10 * len(old), "Review large stock change")
     prices = {k: (proposed if with_prices else prior)[k] for k in keep}
     changed = {k for k in prices if prices[k] != prior[k]}
     moved = sum(Decimal(prices[k][0]) != Decimal(prior[k][0]) for k in changed)
     require(moved <= len(old) * .10, "Unexpected number of retail price changes")
     # Retain exact bytes of the previous offers, including CDATA.
-    # Missing offers stay absent, never turn an unknown supplier quantity into zero.
+    # Missing is only converted to zero by the complete, identity-checked supplier build.
     head, sep, body = before.read_bytes().partition(b"<offers>\n")
     require(sep and body.endswith(b"</offers></shop></yml_catalog>\n"), "Unexpected XML format")
     blocks = body.split(b"</offer>\n")
@@ -105,6 +118,11 @@ def update(site, before, previous, new_ids, minimum=32000, with_prices=False):
         if clock:
             require(b'<category id="10662"' in head, "Missing chess category in published XML")
             output.write(clock)
+        for oid, (cat, xml, evidence) in restored.items():
+            require(b'<category id="' + cat.encode() + b'"' in head, "Check existing category")
+            output.write(xml)
+            keep[oid] = fresh[oid]
+            prices[oid] = evidence
         output.write(blocks[-1])
     if clock:
         keep[ABSENT_SKU] = fresh[ABSENT_SKU]
@@ -112,13 +130,20 @@ def update(site, before, previous, new_ids, minimum=32000, with_prices=False):
     # The next full import still needs to detect all newly discovered IDs.
     ids = set(new_ids.read_text(encoding="utf-8").splitlines())
     require(len(ids.intersection(old)) == previous["new_items"], "Inconsistent new item list")
-    shutil.copyfile(new_ids, site / "new_ids.txt")
+    if restored:
+        from sync import new_offer_id
+        ids.update(oid for oid in restored if fresh[oid][0].startswith("JUK-")
+                   and new_offer_id(fresh[oid][0][4:]) == oid)
+        (site / "new_ids.txt").write_text("\n".join(sorted(ids)) + "\n", encoding="utf-8")
+    else:
+        shutil.copyfile(new_ids, site / "new_ids.txt")
     report["new_items"] = len(ids.intersection(keep))
     report["store_matched"] = len(keep) - report["new_items"]
     report["store_not_in_feeds"] = report["store_items"] - report["store_matched"]
     report["feed_mb"] = round(path.stat().st_size / 2**20, 1)
     report["stock_refresh"] = {"changed": changes, "absent": len(old.keys()-keep.keys()),
-                               "restored_as_zero": int(bool(clock)),
+                               "restored_as_zero": int(bool(clock)) + sum(keep[o][1] == 0 for o in restored),
+                               "recovered": len(restored),
                                "deferred": len(fresh)-len(keep)}
     if with_prices:
         report["price_refresh"] = {"checked": len(keep), "changed": moved, "including_reference": len(changed)}
@@ -131,7 +156,7 @@ def update(site, before, previous, new_ids, minimum=32000, with_prices=False):
             "Published data verification failed")
     (site / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     print("Stock refresh:", report["stock_refresh"])
-    return bool(changes or changed or clock or len(keep) != len(old))
+    return bool(changes or changed or clock or restored or len(keep) != len(old))
 
 
 if __name__ == "__main__":
@@ -140,5 +165,4 @@ if __name__ == "__main__":
     if not update(Path("site"), Path("before.xml"),
                   json.loads(Path("state.json").read_text(encoding="utf-8")), Path("prev_new_ids.txt"),
                   with_prices=with_prices):
-        print("No feed changes. Retaining the published feed and timestamp.")
-        Path("unchanged.flag").touch()
+        print("All seven feeds checked. Publish the fresh verification time even if stock is unchanged.")
